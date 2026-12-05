@@ -12,7 +12,7 @@ The library keeps the `cuckoofilter` import name. Replace the upstream dependenc
 
 ```toml
 [dependencies]
-cuckoofilter = { package = "valkey-cuckoo", version = "0.2.0" }
+cuckoofilter = { package = "valkey-cuckoo", version = "0.2.1" }
 ```
 
 ## Deterministic eviction
@@ -29,7 +29,7 @@ filter.add("hello world").unwrap();
 assert!(filter.contains("hello world"));
 ```
 
-Identical RNG states and operation sequences produce identical eviction choices when input hashes match. Replicas must use the same seed, operation order, hashing behavior, and RNG implementation. Cross-platform or cross-version replication also requires stable hashing of input values.
+Identical RNG states and operation sequences produce identical eviction choices when input hashes match. Replicas must use the same seed, operation order, hashing behavior, and RNG implementation. Cross-platform or cross-version replication also requires stable hashing of input values. Since 0.2.1, eviction samples 32-bit values, so RNG consumption and eviction choices are the same on 32-bit and 64-bit targets; 0.2.0 on 64-bit targets made different choices.
 
 `new()` and `with_capacity()` continue to use `ThreadRng`; storing it makes the default filter neither `Send` nor `Sync`. Seeded RNGs such as `ChaCha8Rng` can provide those traits. `with_hasher_and_rng` selects the hasher type; it does not retain the supplied hasher's state.
 

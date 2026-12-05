@@ -4,15 +4,18 @@ use rand_chacha::ChaCha8Rng;
 use siphasher::sip::SipHasher13;
 use std::hash::Hasher;
 
-// Captured from dbaa5d0 before changing bucket storage or insertion dispatch.
+// Captured in 0.2.1 after eviction switched to sampling `u32` offsets. The
+// values are identical on aarch64-apple-darwin and wasm32-wasip1, and equal to
+// what 0.2.0 produced on 32-bit targets. On 64-bit targets 0.2.0 produced
+// other buckets, rejected item 61 instead of 63, and ended at word 291.
 // Do not regenerate these values merely to accommodate a failing test.
 const EXPECTED_BUCKETS: [u8; 64] = [
-    142, 84, 122, 190, 253, 101, 202, 223, 168, 103, 141, 47, 221, 105, 221, 15, 50, 229, 147, 164,
-    244, 125, 133, 31, 188, 194, 107, 200, 149, 248, 254, 170, 122, 182, 136, 202, 204, 190, 140,
-    108, 32, 180, 182, 57, 134, 24, 35, 136, 66, 207, 82, 161, 242, 82, 254, 62, 58, 232, 213, 48,
-    214, 96, 91, 8,
+    136, 48, 122, 84, 253, 101, 202, 104, 168, 103, 91, 47, 200, 105, 50, 221, 108, 164, 147, 229,
+    244, 125, 254, 133, 188, 194, 140, 107, 149, 248, 254, 170, 221, 122, 62, 35, 204, 8, 182, 190,
+    32, 180, 182, 57, 134, 31, 136, 232, 66, 207, 82, 161, 242, 82, 223, 190, 58, 213, 24, 141,
+    214, 202, 15, 96,
 ];
-const EXPECTED_RNG_WORD_POS: u128 = 291;
+const EXPECTED_RNG_WORD_POS: u128 = 34;
 
 // Match Valkey's fixed keys and architecture-independent length encoding.
 #[derive(Clone)]
@@ -53,7 +56,7 @@ fn deterministic_snapshot_fixture() {
             accepted.push(item);
         }
     }
-    assert_eq!(accepted, (0..63).chain([84]).collect::<Vec<_>>());
+    assert_eq!(accepted, (0..61).chain([62, 63, 84]).collect::<Vec<_>>());
     assert_eq!(filter.len(), EXPECTED_BUCKETS.len());
     assert_eq!(filter.as_bytes(), EXPECTED_BUCKETS);
     assert_eq!(filter.rng().get_word_pos(), EXPECTED_RNG_WORD_POS);

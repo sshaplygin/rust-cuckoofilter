@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cuckoofilter = { package = "valkey-cuckoo", version = "0.2.0" }
+//! cuckoofilter = { package = "valkey-cuckoo", version = "0.2.1" }
 //! ```
 //!
 //! And this in your crate root:
@@ -417,7 +417,7 @@ impl<H: Hasher + Default, R: rand::RngCore> CuckooFilter<H, R> {
         let mut changes = Vec::new();
         for _ in 0..self.max_kicks {
             let slot = (index % self.bucket_count()) * self.bucket_size
-                + self.rng.gen_range(0..self.bucket_size);
+                + eviction_offset(&mut self.rng, self.bucket_size);
             let displaced = self.buckets[slot];
             if rollback {
                 changes.push((slot, displaced));
@@ -536,6 +536,18 @@ impl<H: Hasher + Default> CuckooFilter<H> {
     }
 }
 
+/// Choose the slot to evict within a bucket of `bucket_size` slots.
+///
+/// Samples a `u32` so that the RNG consumption and the chosen slot do not
+/// depend on the target's pointer width. In rand 0.8, sampling a `usize` range
+/// draws a `u64` on 64-bit targets and a `u32` on 32-bit targets, which makes
+/// two filters with the same RNG state diverge after the first eviction.
+/// Constructors limit `bucket_size` to 1..=255, so the conversion is lossless.
+fn eviction_offset<R: Rng + ?Sized>(rng: &mut R, bucket_size: usize) -> usize {
+    debug_assert!((1..=255).contains(&bucket_size));
+    rng.gen_range(0..bucket_size as u32) as usize
+}
+
 /// A minimal representation of the CuckooFilter which can be transfered or stored, then recovered at a later stage.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde_support", derive(Deserialize, Serialize))]
@@ -570,8 +582,47 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::SeedableRng;
+    use rand::{RngCore, SeedableRng};
     use rand_chacha::ChaCha8Rng;
+
+    // rand 0.8 `u32` range sampling, written against raw 32-bit words so that
+    // it cannot depend on the pointer width: multiply into 64 bits, keep the
+    // high half, and reject low halves above the zone.
+    fn reference_offset(rng: &mut ChaCha8Rng, bucket_size: u32) -> usize {
+        let zone = (bucket_size << bucket_size.leading_zeros()).wrapping_sub(1);
+        loop {
+            let product = u64::from(rng.next_u32()) * u64::from(bucket_size);
+            if product as u32 <= zone {
+                return (product >> 32) as usize;
+            }
+        }
+    }
+
+    #[test]
+    fn eviction_offsets_use_fixed_width_sampling() {
+        // Pinned on aarch64 and checked on wasm32. Sampling `usize` draws
+        // 64-bit words on 64-bit targets and changes both values.
+        const EXPECTED: [usize; 16] = [3, 1, 1, 1, 1, 3, 3, 3, 2, 2, 2, 3, 2, 1, 2, 0];
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let offsets: Vec<usize> = (0..16).map(|_| eviction_offset(&mut rng, 4)).collect();
+        assert_eq!(offsets, EXPECTED);
+        // One 32-bit word per attempt; rand 0.8 rejects about half of the
+        // words for a bucket size of 4, so 16 draws consume 35 words.
+        assert_eq!(rng.get_word_pos(), 35);
+
+        for bucket_size in [1, 2, 3, 4, 5, 7, 8, 100, 255] {
+            let mut rng = ChaCha8Rng::seed_from_u64(7);
+            let mut reference = rng.clone();
+            for _ in 0..1000 {
+                assert_eq!(
+                    eviction_offset(&mut rng, bucket_size),
+                    reference_offset(&mut reference, bucket_size as u32),
+                    "bucket size {bucket_size}"
+                );
+                assert_eq!(rng.get_word_pos(), reference.get_word_pos());
+            }
+        }
+    }
 
     #[test]
     fn test_deterministic_eviction() {

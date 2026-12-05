@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## valkey-cuckoo 0.2.1 — unreleased
+
+- Sample eviction slots as `u32` instead of `usize`. rand 0.8 draws a `u64` for a `usize` range on 64-bit targets and a `u32` on 32-bit targets, so 0.2.0 consumed a different number of RNG words and chose different slots depending on the pointer width. Filters with the same seed and operations now reach the same bucket bytes and RNG position on all targets.
+- Add a unit test that pins the eviction offsets and RNG word position for a fixed seed, checked against a reference built from raw 32-bit words.
+
+### Compatibility with 0.2.0
+
+- On 64-bit targets, eviction choices and RNG consumption change after the first eviction. Snapshots saved by 0.2.0 still restore, but continuing insertion from them follows the new sequence, so a 0.2.0 and a 0.2.1 replica of the same filter diverge. On 32-bit targets the behavior is unchanged.
+- The deterministic snapshot fixture is regenerated: same seed and items, new bucket bytes, RNG word position 34 instead of 291, and item 61 rejected instead of item 63.
+
 ## valkey-cuckoo 0.2.0 — 2026-09-19
 
 - Add configurable bucket sizes and eviction limits with contiguous fingerprint storage.
