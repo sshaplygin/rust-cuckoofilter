@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- Add `try_add_hashed_with_rng`, which inserts a precomputed hash with evictions that draw from a caller-supplied RNG (`G: Rng + ?Sized`) instead of the stored one. On failure it restores buckets and length; rolling back the RNG is left to the caller, who discards the state it reached. It shares one insertion implementation with `add`, `try_add`, `try_add_hashed` and `test_and_add`, so all of them draw the starting-bucket `bool` and then one slot offset per eviction in the same order, and nothing when a candidate bucket has a free slot.
+- Remove the `R: RngCore` bound from every method and constructor that does not draw from the stored RNG, and from `From<&CuckooFilter<H, R>> for ExportedCuckooFilter`. A filter can now be built with `()` as its RNG, for example `CuckooFilter::<H, ()>::with_config_and_rng(capacity, bucket_size, max_kicks, ())` or `from_bytes_with_rng(.., ())`, and keep its RNG state elsewhere. With `ChaCha8Rng`, this lets an embedding store a 16-byte word position per filter instead of the 312-byte RNG and create the RNG only for insertions that need evictions.
+- `ItemHash::random_index` accepts unsized RNGs (`R: Rng + ?Sized`).
+- Add tests that compare a stored ChaCha8 RNG with a word position restored for each eviction and with a caller-held `dyn RngCore`, over 4,000 insertions with deletions and failed insertions in eight configurations, checking bucket bytes, length and RNG position after every step; and tests that a failed insertion leaves buckets and length unchanged and that a free-slot insertion draws nothing.
+
+### Compatibility with 0.2.1
+
+- No behavior change. Existing methods consume the stored RNG exactly as before; the snapshot fixture (bucket bytes and RNG word position 34) is unchanged.
+
 ## valkey-cuckoo 0.2.1 — 2026-12-05
 
 - Sample eviction slots as `u32` instead of `usize`. rand 0.8 draws a `u64` for a `usize` range on 64-bit targets and a `u32` on 32-bit targets, so 0.2.0 consumed a different number of RNG words and chose different slots depending on the pointer width. Filters with the same seed and operations now reach the same bucket bytes and RNG position on all targets.

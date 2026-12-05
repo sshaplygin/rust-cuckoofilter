@@ -67,6 +67,11 @@ impl StdError for CuckooError {
 /// `Sync`. Use a custom RNG with the required traits when sharing filters
 /// between threads.
 ///
+/// `R` can also be a type that is not an RNG, such as `()`, when the caller
+/// keeps the RNG state itself. Such a filter supports every operation except
+/// the ones that draw from the stored RNG (`add`, `try_add`, `try_add_hashed`
+/// and `test_and_add`); insert with [`Self::try_add_hashed_with_rng`] instead.
+///
 /// # Examples
 ///
 /// ```
@@ -136,7 +141,7 @@ impl CuckooFilter<DefaultHasher> {
     }
 }
 
-impl<R: rand::RngCore> CuckooFilter<DefaultHasher, R> {
+impl<R> CuckooFilter<DefaultHasher, R> {
     /// Constructs a filter with the given capacity and RNG, using `DefaultHasher`.
     ///
     /// Identical RNG states and insertion sequences produce identical evictions
@@ -155,12 +160,13 @@ impl<R: rand::RngCore> CuckooFilter<DefaultHasher, R> {
     }
 }
 
-impl<H: Hasher + Default, R: rand::RngCore> CuckooFilter<H, R> {
+impl<H: Hasher + Default, R> CuckooFilter<H, R> {
     /// Constructs a filter with the given capacity, hasher type, and RNG.
     ///
     /// The supplied hasher selects the type `H`; its state is not retained.
     /// The filter creates `H::default()` for each hash operation.
-    /// The RNG is stored without consuming any random values.
+    /// The RNG is stored without consuming any random values. Pass `()` to
+    /// store no RNG and supply one to [`Self::try_add_hashed_with_rng`].
     ///
     /// ```
     /// use cuckoofilter::CuckooFilter;
@@ -367,86 +373,54 @@ impl<H: Hasher + Default, R: rand::RngCore> CuckooFilter<H, R> {
         self.put(h.fp.data[0], h.i1) || self.put(h.fp.data[0], h.i2)
     }
 
-    /// Adds `data` to the filter. Returns `Ok` if the insertion was successful,
-    /// but could fail with a `NotEnoughSpace` error, especially when the filter
-    /// is nearing its capacity.
-    /// Note that while you can put any hashable type in the same filter, beware
-    /// for side effects like that the same number can have diferent hashes
-    /// depending on the type.
-    /// So for the filter, 4711i64 isn't the same as 4711u64.
+    /// Insert a precomputed hash with evictions that draw from `rng` instead of
+    /// the stored RNG, including another copy of a matching fingerprint.
     ///
-    /// **Note:** When this returns `NotEnoughSpace`, the element given was
-    /// actually added to the filter, but some random *other* element was
-    /// removed. This might improve in the future.
-    pub fn add<T: ?Sized + Hash>(&mut self, data: &T) -> Result<(), CuckooError> {
-        self.insert(&Self::hash_item(data), false)
-    }
-
-    /// Insert without dropping existing fingerprints on failure.
-    /// The RNG must clone into an independent state to roll back its stream too.
-    pub fn try_add<T: ?Sized + Hash>(&mut self, data: &T) -> Result<(), CuckooError>
-    where
-        R: Clone,
-    {
-        self.try_add_hashed(&Self::hash_item(data))
-    }
-
-    /// Insert a precomputed hash, including another copy of a matching fingerprint.
+    /// Draws from `rng` in the same order as [`Self::try_add_hashed`] does from
+    /// the stored RNG: nothing if a candidate bucket has a free slot, otherwise
+    /// one `bool` for the starting bucket and one slot offset per eviction. A
+    /// caller that saves and restores the RNG state between calls therefore
+    /// gets the same buckets and RNG state as a filter that stores the RNG.
     ///
-    /// On failure restores buckets, length, and RNG state. The hash must have
-    /// been produced with this filter's hasher, and the RNG's clone must have
-    /// independent state for its stream to be rolled back.
-    pub fn try_add_hashed(&mut self, h: &ItemHash) -> Result<(), CuckooError>
-    where
-        R: Clone,
-    {
-        let previous_rng = self.rng.clone();
-        let result = self.insert(h, true);
-        if result.is_err() {
-            self.rng = previous_rng;
-        }
-        result
-    }
-
-    fn insert(&mut self, h: &ItemHash, rollback: bool) -> Result<(), CuckooError> {
-        if self.try_add_no_evict_hashed(h) {
-            return Ok(());
-        }
-        let mut index = h.random_index(&mut self.rng);
-        let mut fp = h.fp.data[0];
-        let mut changes = Vec::new();
-        for _ in 0..self.max_kicks {
-            let slot = (index % self.bucket_count()) * self.bucket_size
-                + eviction_offset(&mut self.rng, self.bucket_size);
-            let displaced = self.buckets[slot];
-            if rollback {
-                changes.push((slot, displaced));
-            }
-            self.buckets[slot] = fp;
-            index = get_alt_index::<H>(Fingerprint { data: [displaced] }, index);
-            if self.put(displaced, index) {
-                return Ok(());
-            }
-            fp = displaced;
-        }
-        if rollback {
-            for (slot, previous) in changes.into_iter().rev() {
-                self.buckets[slot] = previous;
-            }
-        }
-        Err(CuckooError::NotEnoughSpace)
-    }
-
-    /// Adds `data` to the filter if it does not exist in the filter yet.
-    /// Returns `Ok(true)` if `data` was not yet present in the filter and added
-    /// successfully.
-    pub fn test_and_add<T: ?Sized + Hash>(&mut self, data: &T) -> Result<bool, CuckooError> {
-        let h = Self::hash_item(data);
-        if self.contains_hashed(&h) {
-            Ok(false)
-        } else {
-            self.insert(&h, false).map(|_| true)
-        }
+    /// On failure restores buckets and length, but not `rng`: to roll back the
+    /// RNG, discard the state it reached. The hash must have been produced with
+    /// this filter's hasher. The stored RNG, if any, is not used.
+    ///
+    /// ```
+    /// use cuckoofilter::CuckooFilter;
+    /// use rand::SeedableRng;
+    /// use rand_chacha::ChaCha8Rng;
+    /// use std::collections::hash_map::DefaultHasher;
+    ///
+    /// // Keep only the ChaCha8 word position between insertions.
+    /// let mut filter =
+    ///     CuckooFilter::<DefaultHasher, ()>::with_config_and_rng(64, 4, 32, ()).unwrap();
+    /// let mut position = 0;
+    /// for item in 0..100_u64 {
+    ///     let h = CuckooFilter::<DefaultHasher, ()>::hash_item(&item);
+    ///     if filter.try_add_no_evict_hashed(&h) {
+    ///         continue;
+    ///     }
+    ///     let mut rng = ChaCha8Rng::seed_from_u64(42);
+    ///     rng.set_word_pos(position);
+    ///     if filter.try_add_hashed_with_rng(&h, &mut rng).is_ok() {
+    ///         position = rng.get_word_pos();
+    ///     }
+    /// }
+    /// ```
+    pub fn try_add_hashed_with_rng<G: Rng + ?Sized>(
+        &mut self,
+        h: &ItemHash,
+        rng: &mut G,
+    ) -> Result<(), CuckooError> {
+        let CuckooFilter {
+            buckets,
+            bucket_size,
+            max_kicks,
+            len,
+            ..
+        } = self;
+        insert::<H, G>(buckets, *bucket_size, *max_kicks, len, h, true, rng)
     }
 
     /// Number of items in the filter.
@@ -515,16 +489,80 @@ impl<H: Hasher + Default, R: rand::RngCore> CuckooFilter<H, R> {
     }
 
     fn put(&mut self, fp: u8, index: usize) -> bool {
-        let start = (index % self.bucket_count()) * self.bucket_size;
-        if let Some(slot) = self.buckets[start..start + self.bucket_size]
-            .iter_mut()
-            .find(|f| **f == EMPTY_FINGERPRINT)
-        {
-            *slot = fp;
-            self.len += 1;
-            return true;
+        put(
+            &mut self.buckets,
+            self.bucket_size,
+            &mut self.len,
+            fp,
+            index,
+        )
+    }
+}
+
+impl<H: Hasher + Default, R: rand::RngCore> CuckooFilter<H, R> {
+    /// Adds `data` to the filter. Returns `Ok` if the insertion was successful,
+    /// but could fail with a `NotEnoughSpace` error, especially when the filter
+    /// is nearing its capacity.
+    /// Note that while you can put any hashable type in the same filter, beware
+    /// for side effects like that the same number can have diferent hashes
+    /// depending on the type.
+    /// So for the filter, 4711i64 isn't the same as 4711u64.
+    ///
+    /// **Note:** When this returns `NotEnoughSpace`, the element given was
+    /// actually added to the filter, but some random *other* element was
+    /// removed. This might improve in the future.
+    pub fn add<T: ?Sized + Hash>(&mut self, data: &T) -> Result<(), CuckooError> {
+        self.insert(&Self::hash_item(data), false)
+    }
+
+    /// Insert without dropping existing fingerprints on failure.
+    /// The RNG must clone into an independent state to roll back its stream too.
+    pub fn try_add<T: ?Sized + Hash>(&mut self, data: &T) -> Result<(), CuckooError>
+    where
+        R: Clone,
+    {
+        self.try_add_hashed(&Self::hash_item(data))
+    }
+
+    /// Insert a precomputed hash, including another copy of a matching fingerprint.
+    ///
+    /// On failure restores buckets, length, and RNG state. The hash must have
+    /// been produced with this filter's hasher, and the RNG's clone must have
+    /// independent state for its stream to be rolled back.
+    pub fn try_add_hashed(&mut self, h: &ItemHash) -> Result<(), CuckooError>
+    where
+        R: Clone,
+    {
+        let previous_rng = self.rng.clone();
+        let result = self.insert(h, true);
+        if result.is_err() {
+            self.rng = previous_rng;
         }
-        false
+        result
+    }
+
+    fn insert(&mut self, h: &ItemHash, rollback: bool) -> Result<(), CuckooError> {
+        let CuckooFilter {
+            buckets,
+            bucket_size,
+            max_kicks,
+            len,
+            rng,
+            ..
+        } = self;
+        insert::<H, R>(buckets, *bucket_size, *max_kicks, len, h, rollback, rng)
+    }
+
+    /// Adds `data` to the filter if it does not exist in the filter yet.
+    /// Returns `Ok(true)` if `data` was not yet present in the filter and added
+    /// successfully.
+    pub fn test_and_add<T: ?Sized + Hash>(&mut self, data: &T) -> Result<bool, CuckooError> {
+        let h = Self::hash_item(data);
+        if self.contains_hashed(&h) {
+            Ok(false)
+        } else {
+            self.insert(&h, false).map(|_| true)
+        }
     }
 }
 
@@ -534,6 +572,65 @@ impl<H: Hasher + Default> CuckooFilter<H> {
         Self::with_config_and_rng(capacity, BUCKET_SIZE, MAX_REBUCKET, rand::thread_rng())
             .expect("invalid filter capacity")
     }
+}
+
+/// Store `fp` in the first free slot of the bucket at `index`, if any.
+fn put(buckets: &mut [u8], bucket_size: usize, len: &mut usize, fp: u8, index: usize) -> bool {
+    let start = (index % (buckets.len() / bucket_size)) * bucket_size;
+    if let Some(slot) = buckets[start..start + bucket_size]
+        .iter_mut()
+        .find(|f| **f == EMPTY_FINGERPRINT)
+    {
+        *slot = fp;
+        *len += 1;
+        return true;
+    }
+    false
+}
+
+/// Insert `h`, evicting fingerprints with randomness drawn from `rng`.
+///
+/// The only insertion implementation, shared by the stored-RNG methods and
+/// [`CuckooFilter::try_add_hashed_with_rng`] so that both consume the RNG in
+/// the same order: nothing when a candidate bucket has a free slot, otherwise
+/// one `bool` for the starting bucket, then one slot offset per eviction. With
+/// `rollback`, a failure restores every displaced fingerprint; `len` changes
+/// only on success. The RNG is never rolled back here.
+fn insert<H: Hasher + Default, G: Rng + ?Sized>(
+    buckets: &mut [u8],
+    bucket_size: usize,
+    max_kicks: u32,
+    len: &mut usize,
+    h: &ItemHash,
+    rollback: bool,
+    rng: &mut G,
+) -> Result<(), CuckooError> {
+    let mut fp = h.fp.data[0];
+    if put(buckets, bucket_size, len, fp, h.i1) || put(buckets, bucket_size, len, fp, h.i2) {
+        return Ok(());
+    }
+    let bucket_count = buckets.len() / bucket_size;
+    let mut index = h.random_index(rng);
+    let mut changes = Vec::new();
+    for _ in 0..max_kicks {
+        let slot = (index % bucket_count) * bucket_size + eviction_offset(rng, bucket_size);
+        let displaced = buckets[slot];
+        if rollback {
+            changes.push((slot, displaced));
+        }
+        buckets[slot] = fp;
+        index = get_alt_index::<H>(Fingerprint { data: [displaced] }, index);
+        if put(buckets, bucket_size, len, displaced, index) {
+            return Ok(());
+        }
+        fp = displaced;
+    }
+    if rollback {
+        for (slot, previous) in changes.into_iter().rev() {
+            buckets[slot] = previous;
+        }
+    }
+    Err(CuckooError::NotEnoughSpace)
 }
 
 /// Choose the slot to evict within a bucket of `bucket_size` slots.
@@ -567,7 +664,6 @@ impl<H: Hasher + Default> From<ExportedCuckooFilter> for CuckooFilter<H> {
 impl<H, R> From<&CuckooFilter<H, R>> for ExportedCuckooFilter
 where
     H: Hasher + Default,
-    R: rand::RngCore,
 {
     /// Converts a `CuckooFilter` into a simplified version which can be serialized and stored
     /// for later use.

@@ -72,6 +72,21 @@ takes O(bucket_size) time, and does not allocate or consume randomness. It retur
 `false` without changing state when both buckets are full, even if other buckets
 have room. This can bound the work spent retrying nearly full filters.
 
+### Keeping the RNG outside the filter
+
+A filter does not have to store its RNG. Construct it with `()` as the RNG
+(`CuckooFilter<H, ()>`) and pass an RNG to `try_add_hashed_with_rng` for each
+insertion that needs one. This method draws from the supplied RNG in the same
+order that `try_add_hashed` draws from a stored RNG, so the buckets and RNG state
+are the same. On failure it restores the buckets and length, but not the supplied
+RNG: discard the state that the RNG reached. Every other method except `add`,
+`try_add`, `try_add_hashed` and `test_and_add` is available for such a filter.
+
+This lets a program that keeps many small filters store only an RNG position per
+filter. For example, store the ChaCha8 word position, call
+`try_add_no_evict_hashed` first, and create a `ChaCha8Rng` with `set_word_pos`
+only when no candidate slot is free.
+
 ### Raw storage and defragmentation
 
 `as_bytes()` borrows the fingerprint allocation without copying. There is one

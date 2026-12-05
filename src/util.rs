@@ -61,7 +61,7 @@ impl ItemHash {
         Self { fp, i1, i2 }
     }
 
-    pub fn random_index<R: ::rand::Rng>(&self, r: &mut R) -> usize {
+    pub fn random_index<R: ::rand::Rng + ?Sized>(&self, r: &mut R) -> usize {
         if r.gen() {
             self.i1
         } else {
