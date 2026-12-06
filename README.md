@@ -87,6 +87,20 @@ filter. For example, store the ChaCha8 word position, call
 `try_add_no_evict_hashed` first, and create a `ChaCha8Rng` with `set_word_pos`
 only when no candidate slot is free.
 
+### Keeping the configuration outside the filter
+
+`CompactCuckooFilter<H>` stores only the fingerprint buffer and the item count:
+24 bytes on 64-bit targets, against 40 for `CuckooFilter<H, ()>`. The caller
+keeps the bucket size and the eviction limit and passes them to each method, for
+example `contains_hashed(&hash, bucket_size)` and
+`try_add_hashed_with_rng(&hash, bucket_size, max_kicks, &mut rng)`. Always pass
+the bucket size that the filter was created or restored with. The methods run
+the same code as the `CuckooFilter` methods, so with the same bucket bytes,
+configuration and RNG state the two types give the same buckets, length and RNG
+state. `with_config`, `from_bytes`, `from_export`, `as_bytes`,
+`realloc_buckets`, `memory_usage` and `export` match their `CuckooFilter`
+counterparts.
+
 ### Raw storage and defragmentation
 
 `as_bytes()` borrows the fingerprint allocation without copying. There is one

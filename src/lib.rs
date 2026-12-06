@@ -17,11 +17,13 @@
 //! ```
 
 mod bucket;
+mod compact;
 mod util;
 
 use crate::bucket::{Fingerprint, BUCKET_SIZE, EMPTY_FINGERPRINT};
 use crate::util::{get_alt_index, get_fai};
 
+pub use crate::compact::CompactCuckooFilter;
 pub use crate::util::ItemHash;
 
 use std::collections::hash_map::DefaultHasher;
@@ -208,17 +210,7 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
 
     /// Number of fingerprint bytes allocated for these parameters.
     pub fn allocation_size(capacity: usize, bucket_size: usize) -> Result<usize, CuckooError> {
-        if !(1..=255).contains(&bucket_size) {
-            return Err(CuckooError::InvalidConfiguration);
-        }
-        let count = capacity
-            .max(1)
-            .checked_add(bucket_size - 1)
-            .and_then(|n| (n / bucket_size).checked_next_power_of_two())
-            .and_then(|n| n.checked_mul(bucket_size))
-            .filter(|n| *n <= isize::MAX as usize)
-            .ok_or(CuckooError::InvalidConfiguration)?;
-        Ok(count)
+        allocation_size(capacity, bucket_size)
     }
 
     /// Restore raw buckets with an explicitly supplied RNG state and configuration.
@@ -250,15 +242,10 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
         max_kicks: u32,
         rng: R,
     ) -> Result<Self, CuckooError> {
-        if !(1..=255).contains(&bucket_size)
-            || max_kicks == 0
-            || values.is_empty()
-            || !values.len().is_multiple_of(bucket_size)
-            || !(values.len() / bucket_size).is_power_of_two()
-            || values.iter().filter(|&&fp| fp != EMPTY_FINGERPRINT).count() != length
-        {
+        if max_kicks == 0 {
             return Err(CuckooError::InvalidExport);
         }
+        validate_bytes(&values, length, bucket_size)?;
         Ok(Self {
             buckets: values,
             bucket_size,
@@ -285,30 +272,7 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
     /// Panics if the returned length changes. If this happens or `f` panics,
     /// the filter is cleared, retaining its capacity and RNG state.
     pub fn realloc_buckets(&mut self, f: impl FnOnce(Box<[u8]>) -> Box<[u8]>) {
-        // Ownership cannot be recovered if the callback unwinds. Keep the filter
-        // usable if the caller catches that panic; allocate only on this path.
-        struct RestoreOnPanic<'a> {
-            buckets: &'a mut Box<[u8]>,
-            len: &'a mut usize,
-            slots: usize,
-        }
-        impl Drop for RestoreOnPanic<'_> {
-            fn drop(&mut self) {
-                if self.buckets.is_empty() {
-                    *self.buckets = vec![EMPTY_FINGERPRINT; self.slots].into_boxed_slice();
-                    *self.len = 0;
-                }
-            }
-        }
-        let slots = self.buckets.len();
-        let guard = RestoreOnPanic {
-            buckets: &mut self.buckets,
-            len: &mut self.len,
-            slots,
-        };
-        let buckets = f(mem::take(guard.buckets));
-        assert_eq!(buckets.len(), slots, "bucket allocation length changed");
-        *guard.buckets = buckets;
+        realloc_buckets(&mut self.buckets, &mut self.len, f);
     }
 
     /// Access the RNG for saving its state alongside exported fingerprints.
@@ -319,11 +283,6 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
     /// Number of allocated buckets.
     pub fn bucket_count(&self) -> usize {
         self.buckets.len() / self.bucket_size
-    }
-
-    fn bucket(&self, index: usize) -> &[u8] {
-        let start = (index % self.bucket_count()) * self.bucket_size;
-        &self.buckets[start..start + self.bucket_size]
     }
 
     /// Hash an item once for use with the `*_hashed` methods.
@@ -340,7 +299,7 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
 
     /// Check membership using a hash produced with this filter's hasher.
     pub fn contains_hashed(&self, h: &ItemHash) -> bool {
-        self.bucket(h.i1).contains(&h.fp.data[0]) || self.bucket(h.i2).contains(&h.fp.data[0])
+        contains(&self.buckets, self.bucket_size, h)
     }
 
     /// Count matching fingerprints in the two candidate buckets.
@@ -349,18 +308,7 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
     /// of copies of an item. A bucket shared by both indices is counted once.
     /// The hash must have been produced with this filter's hasher.
     pub fn count_hashed(&self, h: &ItemHash) -> usize {
-        let count = |index| {
-            self.bucket(index)
-                .iter()
-                .filter(|&&fp| fp == h.fp.data[0])
-                .count()
-        };
-        let first = count(h.i1);
-        if h.i1 % self.bucket_count() == h.i2 % self.bucket_count() {
-            first
-        } else {
-            first + count(h.i2)
-        }
+        count(&self.buckets, self.bucket_size, h)
     }
 
     /// Insert into a free slot in either candidate bucket, without evictions.
@@ -370,7 +318,7 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
     /// Takes O(bucket_size) time and does not consume randomness or allocate.
     /// The hash must have been produced with this filter's hasher.
     pub fn try_add_no_evict_hashed(&mut self, h: &ItemHash) -> bool {
-        self.put(h.fp.data[0], h.i1) || self.put(h.fp.data[0], h.i2)
+        put_hashed(&mut self.buckets, self.bucket_size, &mut self.len, h)
     }
 
     /// Insert a precomputed hash with evictions that draw from `rng` instead of
@@ -457,7 +405,7 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
     /// Only delete items known to have been inserted: false positives can cause
     /// deletion of a different item. The hash must use this filter's hasher.
     pub fn delete_hashed(&mut self, h: &ItemHash) -> bool {
-        self.remove(h.fp.data[0], h.i1) || self.remove(h.fp.data[0], h.i2)
+        remove_hashed(&mut self.buckets, self.bucket_size, &mut self.len, h)
     }
 
     /// Empty all the buckets in a filter and reset the number of items.
@@ -473,29 +421,6 @@ impl<H: Hasher + Default, R> CuckooFilter<H, R> {
     /// Extracts fingerprint values from all buckets, used for exporting the filters data.
     fn values(&self) -> Vec<u8> {
         self.as_bytes().to_vec()
-    }
-
-    fn remove(&mut self, fp: u8, index: usize) -> bool {
-        let start = (index % self.bucket_count()) * self.bucket_size;
-        if let Some(slot) = self.buckets[start..start + self.bucket_size]
-            .iter_mut()
-            .find(|f| **f == fp)
-        {
-            *slot = EMPTY_FINGERPRINT;
-            self.len -= 1;
-            return true;
-        }
-        false
-    }
-
-    fn put(&mut self, fp: u8, index: usize) -> bool {
-        put(
-            &mut self.buckets,
-            self.bucket_size,
-            &mut self.len,
-            fp,
-            index,
-        )
     }
 }
 
@@ -574,7 +499,96 @@ impl<H: Hasher + Default> CuckooFilter<H> {
     }
 }
 
+// Storage operations shared by `CuckooFilter` and `CompactCuckooFilter`. Both
+// types call these functions with the bucket size and eviction limit they hold
+// or receive, so their lookups, deletions and insertions are the same code.
+// The lookup and slot helpers are not generic, so they need `#[inline]` to be
+// inlined into a dependent crate as the former methods of the generic
+// `CuckooFilter` were; without it a lookup through `CompactCuckooFilter` from
+// another crate was measured about 10 ns slower.
+
+/// Number of fingerprint bytes allocated for `capacity` slots of `bucket_size`.
+fn allocation_size(capacity: usize, bucket_size: usize) -> Result<usize, CuckooError> {
+    if !(1..=255).contains(&bucket_size) {
+        return Err(CuckooError::InvalidConfiguration);
+    }
+    let count = capacity
+        .max(1)
+        .checked_add(bucket_size - 1)
+        .and_then(|n| (n / bucket_size).checked_next_power_of_two())
+        .and_then(|n| n.checked_mul(bucket_size))
+        .filter(|n| *n <= isize::MAX as usize)
+        .ok_or(CuckooError::InvalidConfiguration)?;
+    Ok(count)
+}
+
+/// Check a restored fingerprint buffer: bucket size, power-of-two bucket count
+/// and the number of occupied slots.
+fn validate_bytes(values: &[u8], length: usize, bucket_size: usize) -> Result<(), CuckooError> {
+    if !(1..=255).contains(&bucket_size)
+        || values.is_empty()
+        || !values.len().is_multiple_of(bucket_size)
+        || !(values.len() / bucket_size).is_power_of_two()
+        || values.iter().filter(|&&fp| fp != EMPTY_FINGERPRINT).count() != length
+    {
+        return Err(CuckooError::InvalidExport);
+    }
+    Ok(())
+}
+
+/// The slots of the bucket at `index`, wrapped to the bucket count.
+#[inline]
+fn bucket(buckets: &[u8], bucket_size: usize, index: usize) -> &[u8] {
+    let start = (index % (buckets.len() / bucket_size)) * bucket_size;
+    &buckets[start..start + bucket_size]
+}
+
+#[inline]
+fn contains(buckets: &[u8], bucket_size: usize, h: &ItemHash) -> bool {
+    bucket(buckets, bucket_size, h.i1).contains(&h.fp.data[0])
+        || bucket(buckets, bucket_size, h.i2).contains(&h.fp.data[0])
+}
+
+#[inline]
+fn count(buckets: &[u8], bucket_size: usize, h: &ItemHash) -> usize {
+    let count = |index| {
+        bucket(buckets, bucket_size, index)
+            .iter()
+            .filter(|&&fp| fp == h.fp.data[0])
+            .count()
+    };
+    let bucket_count = buckets.len() / bucket_size;
+    let first = count(h.i1);
+    if h.i1 % bucket_count == h.i2 % bucket_count {
+        first
+    } else {
+        first + count(h.i2)
+    }
+}
+
+/// Clear the first slot holding `fp` in the bucket at `index`, if any.
+#[inline]
+fn remove(buckets: &mut [u8], bucket_size: usize, len: &mut usize, fp: u8, index: usize) -> bool {
+    let start = (index % (buckets.len() / bucket_size)) * bucket_size;
+    if let Some(slot) = buckets[start..start + bucket_size]
+        .iter_mut()
+        .find(|f| **f == fp)
+    {
+        *slot = EMPTY_FINGERPRINT;
+        *len -= 1;
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn remove_hashed(buckets: &mut [u8], bucket_size: usize, len: &mut usize, h: &ItemHash) -> bool {
+    remove(buckets, bucket_size, len, h.fp.data[0], h.i1)
+        || remove(buckets, bucket_size, len, h.fp.data[0], h.i2)
+}
+
 /// Store `fp` in the first free slot of the bucket at `index`, if any.
+#[inline]
 fn put(buckets: &mut [u8], bucket_size: usize, len: &mut usize, fp: u8, index: usize) -> bool {
     let start = (index % (buckets.len() / bucket_size)) * bucket_size;
     if let Some(slot) = buckets[start..start + bucket_size]
@@ -588,10 +602,54 @@ fn put(buckets: &mut [u8], bucket_size: usize, len: &mut usize, fp: u8, index: u
     false
 }
 
+/// Store `h` in a free slot of its first, then its second candidate bucket.
+#[inline]
+fn put_hashed(buckets: &mut [u8], bucket_size: usize, len: &mut usize, h: &ItemHash) -> bool {
+    put(buckets, bucket_size, len, h.fp.data[0], h.i1)
+        || put(buckets, bucket_size, len, h.fp.data[0], h.i2)
+}
+
+/// Pass the bucket allocation to `f` and install the allocation it returns.
+///
+/// Panics if the returned length differs. If that happens or `f` panics, the
+/// buffer is replaced by an empty one of the original length and `len` is set
+/// to zero.
+fn realloc_buckets(
+    buckets: &mut Box<[u8]>,
+    len: &mut usize,
+    f: impl FnOnce(Box<[u8]>) -> Box<[u8]>,
+) {
+    // Ownership cannot be recovered if the callback unwinds. Keep the filter
+    // usable if the caller catches that panic; allocate only on this path.
+    struct RestoreOnPanic<'a> {
+        buckets: &'a mut Box<[u8]>,
+        len: &'a mut usize,
+        slots: usize,
+    }
+    impl Drop for RestoreOnPanic<'_> {
+        fn drop(&mut self) {
+            if self.buckets.is_empty() {
+                *self.buckets = vec![EMPTY_FINGERPRINT; self.slots].into_boxed_slice();
+                *self.len = 0;
+            }
+        }
+    }
+    let slots = buckets.len();
+    let guard = RestoreOnPanic {
+        buckets,
+        len,
+        slots,
+    };
+    let buckets = f(mem::take(guard.buckets));
+    assert_eq!(buckets.len(), slots, "bucket allocation length changed");
+    *guard.buckets = buckets;
+}
+
 /// Insert `h`, evicting fingerprints with randomness drawn from `rng`.
 ///
-/// The only insertion implementation, shared by the stored-RNG methods and
-/// [`CuckooFilter::try_add_hashed_with_rng`] so that both consume the RNG in
+/// The only insertion implementation, shared by the stored-RNG methods,
+/// [`CuckooFilter::try_add_hashed_with_rng`] and
+/// [`CompactCuckooFilter::try_add_hashed_with_rng`] so that all consume the RNG in
 /// the same order: nothing when a candidate bucket has a free slot, otherwise
 /// one `bool` for the starting bucket, then one slot offset per eviction. With
 /// `rollback`, a failure restores every displaced fingerprint; `len` changes
@@ -605,10 +663,10 @@ fn insert<H: Hasher + Default, G: Rng + ?Sized>(
     rollback: bool,
     rng: &mut G,
 ) -> Result<(), CuckooError> {
-    let mut fp = h.fp.data[0];
-    if put(buckets, bucket_size, len, fp, h.i1) || put(buckets, bucket_size, len, fp, h.i2) {
+    if put_hashed(buckets, bucket_size, len, h) {
         return Ok(());
     }
+    let mut fp = h.fp.data[0];
     let bucket_count = buckets.len() / bucket_size;
     let mut index = h.random_index(rng);
     let mut changes = Vec::new();
