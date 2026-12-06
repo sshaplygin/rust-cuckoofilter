@@ -94,7 +94,10 @@ only when no candidate slot is free.
 keeps the bucket size and the eviction limit and passes them to each method, for
 example `contains_hashed(&hash, bucket_size)` and
 `try_add_hashed_with_rng(&hash, bucket_size, max_kicks, &mut rng)`. Always pass
-the bucket size that the filter was created or restored with. The methods run
+the bucket size that the filter was created or restored with. A bucket size of 0
+or larger than the slot count panics, except in `try_add_hashed_with_rng`, which
+returns `InvalidConfiguration` for it, for a bucket size above 255 and for an
+eviction limit of 0. The methods run
 the same code as the `CuckooFilter` methods, so with the same bucket bytes,
 configuration and RNG state the two types give the same buckets, length and RNG
 state. `with_config`, `from_bytes`, `from_export`, `as_bytes`,

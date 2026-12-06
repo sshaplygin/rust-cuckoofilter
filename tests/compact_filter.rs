@@ -318,3 +318,29 @@ fn compact_filter_rejects_zero_kicks_without_drawing() {
     assert!(filter.as_bytes().iter().all(|&fp| fp == 7));
     assert_eq!(filter.len(), 64);
 }
+
+#[test]
+fn compact_filter_rejects_unusable_bucket_size_without_drawing() {
+    // 16 slots, full, so an insertion would have to evict.
+    let full = vec![7_u8; 16].into_boxed_slice();
+    let mut filter = Compact::from_bytes(full, 16, 4).unwrap();
+    let mut rng = rng_at(0);
+    let h = Compact::hash_item(&"x");
+    // 0 and anything above the slot count would divide by a zero bucket
+    // count; 256 does not fit the u32 offset sampling the constructors allow.
+    for bucket_size in [0, 17, 256, usize::MAX] {
+        assert!(matches!(
+            filter.try_add_hashed_with_rng(&h, bucket_size, 16, &mut rng),
+            Err(CuckooError::InvalidConfiguration)
+        ));
+    }
+    assert_eq!(rng.get_word_pos(), 0);
+    assert!(filter.as_bytes().iter().all(|&fp| fp == 7));
+    assert_eq!(filter.len(), 16);
+    // A bucket size equal to the slot count is one bucket and is accepted.
+    assert!(matches!(
+        filter.try_add_hashed_with_rng(&h, 16, 16, &mut rng),
+        Err(CuckooError::NotEnoughSpace)
+    ));
+    assert!(rng.get_word_pos() > 0);
+}

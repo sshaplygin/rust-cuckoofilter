@@ -32,7 +32,10 @@ use rand::Rng;
 ///
 /// Always pass the bucket size that the filter was created or restored with.
 /// Another value does not break memory safety, but lookups and insertions then
-/// use the wrong slots; a bucket size of 0 panics.
+/// use the wrong slots. A bucket size of 0 or larger than the number of slots
+/// makes the lookup, count, deletion and insertion methods and
+/// [`Self::bucket_count`] panic (division by zero), except
+/// [`Self::try_add_hashed_with_rng`], which returns `InvalidConfiguration`.
 ///
 /// ```
 /// use cuckoofilter::CompactCuckooFilter;
@@ -173,8 +176,10 @@ impl<H: Hasher + Default> CompactCuckooFilter<H> {
     /// `bool` for the starting bucket and one slot offset per eviction. On
     /// failure it restores the buckets and length, but not `rng`.
     ///
-    /// Returns `InvalidConfiguration` without drawing if `max_kicks` is 0,
-    /// the value that `CuckooFilter` constructors reject.
+    /// Returns `InvalidConfiguration` without drawing or changing the filter
+    /// if `max_kicks` is 0 or `bucket_size` is outside 1..=255 or larger than
+    /// the number of slots: the values that `CuckooFilter` constructors
+    /// reject or that cannot address a bucket.
     pub fn try_add_hashed_with_rng<G: Rng + ?Sized>(
         &mut self,
         h: &ItemHash,
@@ -182,7 +187,7 @@ impl<H: Hasher + Default> CompactCuckooFilter<H> {
         max_kicks: u32,
         rng: &mut G,
     ) -> Result<(), CuckooError> {
-        if max_kicks == 0 {
+        if max_kicks == 0 || !(1..=255).contains(&bucket_size) || bucket_size > self.buckets.len() {
             return Err(CuckooError::InvalidConfiguration);
         }
         insert::<H, G>(
